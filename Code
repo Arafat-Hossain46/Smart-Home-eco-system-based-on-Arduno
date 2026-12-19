@@ -1,0 +1,832 @@
+/*
+ * =====================================================================
+ *   Smart_Agricultural_Management  —  FINAL VERSION
+ *   Board: Arduino MEGA 2560   (real hardware and Cirkit Designer)
+ * =====================================================================
+ *
+ *  FEATURES
+ *   1. Main LCD      : "Green House" + temperature; fire/gas until normal;
+ *                      wrong password, gate opening, rain, pump started = 5 s each
+ *   2. Door LCD      : keypad door lock screens
+ *   3. Safety LCD    : fire + gas only
+ *   4. Garden LCD    : rain + soil moisture / pump only
+ *   5. Fire          : flame sensor -> red LED + buzzer (green LED = safe)
+ *   6. Gas           : gas sensor   -> red LED + buzzer (green LED = safe)
+ *   7. Rain          : rain sensor  -> LED + buzzer
+ *   8. Climate       : DHT22 -> blue LED (AC) above 27 °C, red LED (heater) below 5 °C
+ *   9. Door lock     : 4x4 keypad + servo, password 1234, auto-lock after 15 s
+ *  10. Garage gate   : ultrasonic sensor + servo, opens within 50 cm, closes after 15 s
+ *  11. Irrigation    : soil sensor + relay + water pump (ON < 40 %, OFF at 60 %)
+ *  12. Solar tracker : 4 LDRs + L298N + 2 DC motors + 4 limit switches
+ *
+ *  KEYPAD:  0-9 = password   # = check   * = clear   D = lock door now
+ *           C = reset SOLAR FAULT
+ *  SERIAL MONITOR (9600 baud): status every 2 s.  Type  r  to reset SOLAR FAULT.
+ *
+ *  LIBRARIES (Library Manager): "Keypad" (Mark Stanley, Alexander Brevig),
+ *                               "DHTStable" (Rob Tillaart)
+ *            Built in:          LiquidCrystal, Servo
+ *
+ *  Everything is non-blocking: no delay() in loop(), every feature runs on its own timer.
+ *
+ * ---------------------------------------------------------------------
+ *  PIN MAP
+ * ---------------------------------------------------------------------
+ *   LCDs (shared)  RS 7, D4 5, D5 4, D6 3, D7 2
+ *   LCD enables    main E 6, door E 32, safety E 33, garden E 34
+ *   DHT22          8
+ *   Gate servo     9          Door servo      22
+ *   Rain           A0 -> LED 11, buzzer 10
+ *   Fire           A1 -> red LED 50, green LED 48, buzzer 51
+ *   Gas            A2 -> red LED 52, green LED 49, buzzer 53
+ *   Soil           A4 -> pump relay 30
+ *   LDRs           TL A5, TR A6, BL A7, BR A8
+ *   L298N          ENA 12, IN1 16, IN2 17 (M1 base)   ENB 13, IN3 18, IN4 19 (M2 tilt)
+ *   Solar limits   left 20, right 21, down 28, up 43
+ *   Keypad         rows 23 25 27 29   columns 31 35 37 39
+ *   Ultrasonic     trig 24, echo 26
+ *   Climate LEDs   blue (AC) 41, red (heater) 42
+ *   Free           14 15 36 38 40 44 45 46 47, A3, A9-A15
+ * =====================================================================
+ */
+
+#include <LiquidCrystal.h>
+#include <Keypad.h>
+#include <Servo.h>
+#include <DHTStable.h>
+
+
+
+// ---- Sensors that need tuning 
+const int FIRE_THRESHOLD   = 200;   // flame AO: BELOW this = fire
+const int GAS_THRESHOLD    = 120;   // gas AO: AT/ABOVE this = leak (simulator 120, real MQ ~300-400)
+const unsigned long GAS_WARMUP_MS = 0UL;   // 0 in the simulator, 60000 on real hardware
+const int RAIN_THRESHOLD   = 500;   // rain AO: BELOW this = wet
+const int SOIL_DRY_RAW     = 590;   // soil reading in dry soil  (calibrate!)
+const int SOIL_WET_RAW     = 280;   // soil reading in water     (calibrate!)
+
+// ---- Parts that come in different types ----
+#define BUZZER_TYPE 0               // 0 = ACTIVE, 1 = LOW-TRIGGER module, 2 = PASSIVE
+#define SOFTWARE_SERVO 0            // door servo: 1 if it doesn't move in Cirkit Designer
+const bool RELAY_ACTIVE_LOW = false;  // pump relay switches ON with LOW
+const bool LDR_INVERTED     = false;  // true for LDR modules that read LOWER in more light
+const bool LIMIT_SWITCH_NC  = false;  // false = switches read LOW when pressed (your wiring)
+
+// ---- Door lock ----
+const char DOOR_PASSWORD[]           = "1234";
+const unsigned long DOOR_AUTOLOCK_MS = 15000UL;  // locks again after 15 s
+const unsigned long WRONG_ALERT_MS   = 30000UL;  // main LCD alert lasts up to 30 s
+const int DOOR_LOCKED_ANGLE = 90, DOOR_OPEN_ANGLE = 0;
+
+// ---- Garage gate ----
+const int  VEHICLE_DETECT_CM        = 50;        // car zone 2..50 cm
+const unsigned long GATE_CLOSE_MS   = 15000UL;   // close after 15 s with no car
+const int GATE_CLOSED_ANGLE = 0, GATE_OPEN_ANGLE = 90;
+
+// ---- Climate ----
+const float AC_ON_ABOVE_C     = 27.0;
+const float HEATER_ON_BELOW_C = 5.0;
+
+// ---- Irrigation ----
+const int PUMP_ON_BELOW_PCT          = 40;
+const int PUMP_OFF_AT_PCT            = 60;
+const unsigned long PUMP_MAX_RUN_MS  = 180000UL;  // 3 min max
+const unsigned long PUMP_REST_MS     = 600000UL;  // then rest 10 min
+
+// ---- Solar tracker ----
+const int SOLAR_START_DIFF  = 50, SOLAR_STOP_DIFF = 15;
+const int SOLAR_NIGHT_BELOW = 100, SOLAR_DAY_ABOVE = 150;
+const unsigned long SOLAR_TIMEOUT_MS = 20000UL;  // one move longer than 20 s = fault
+const uint8_t SOLAR_MOTOR_SPEED = 180;
+
+// ---- LCD timing ----
+const unsigned long EVENT_SHOW_MS = 5000UL;      // main LCD: each event message 5 s
+
+// =====================================================================
+//                         PINS
+// =====================================================================
+const uint8_t LCD_RS = 7, LCD_D4 = 5, LCD_D5 = 4, LCD_D6 = 3, LCD_D7 = 2;
+const uint8_t LCD_E_MAIN = 6, LCD_E_DOOR = 32, LCD_E_SAFETY = 33, LCD_E_GARDEN = 34;
+
+const uint8_t PIN_DHT = 8;
+const uint8_t PIN_GATE_SERVO = 9, PIN_DOOR_SERVO = 22;
+const uint8_t PIN_RAIN = A0, PIN_RAIN_LED = 11, PIN_RAIN_BUZZ = 10;
+const uint8_t PIN_FIRE = A1, PIN_FIRE_RED = 50, PIN_FIRE_GREEN = 48, PIN_FIRE_BUZZ = 51;
+const uint8_t PIN_GAS  = A2, PIN_GAS_RED  = 52, PIN_GAS_GREEN  = 49, PIN_GAS_BUZZ  = 53;
+const uint8_t PIN_SOIL = A4, PIN_PUMP_RELAY = 30;
+const uint8_t PIN_LDR_TL = A5, PIN_LDR_TR = A6, PIN_LDR_BL = A7, PIN_LDR_BR = A8;
+const uint8_t PIN_H_EN = 12, PIN_H_IN1 = 16, PIN_H_IN2 = 17;
+const uint8_t PIN_V_EN = 13, PIN_V_IN3 = 18, PIN_V_IN4 = 19;
+const uint8_t PIN_LIM_LEFT = 20, PIN_LIM_RIGHT = 21, PIN_LIM_DOWN = 28, PIN_LIM_UP = 43;
+const uint8_t PIN_TRIG = 24, PIN_ECHO = 26;
+const uint8_t PIN_AC_LED = 41, PIN_HEATER_LED = 42;
+byte keypadRows[4] = {23, 25, 27, 29};
+byte keypadCols[4] = {31, 35, 37, 39};
+
+// =====================================================================
+//                         OBJECTS
+// =====================================================================
+LiquidCrystal mainLcd  (LCD_RS, LCD_E_MAIN,   LCD_D4, LCD_D5, LCD_D6, LCD_D7);
+LiquidCrystal doorLcd  (LCD_RS, LCD_E_DOOR,   LCD_D4, LCD_D5, LCD_D6, LCD_D7);
+LiquidCrystal safetyLcd(LCD_RS, LCD_E_SAFETY, LCD_D4, LCD_D5, LCD_D6, LCD_D7);
+LiquidCrystal gardenLcd(LCD_RS, LCD_E_GARDEN, LCD_D4, LCD_D5, LCD_D6, LCD_D7);
+
+char keyMap[4][4] = {
+  {'1','2','3','A'},
+  {'4','5','6','B'},
+  {'7','8','9','C'},
+  {'*','0','#','D'}
+};
+Keypad keypad(makeKeymap(keyMap), keypadRows, keypadCols, 4, 4);
+Servo doorServo, gateServo;
+DHTStable DHT;
+
+// =====================================================================
+//                         ALERTS (main LCD list, in this order)
+// =====================================================================
+enum AlertId : uint8_t {
+  AL_FIRE, AL_GAS, AL_RAIN, AL_WRONG_PW, AL_PUMP_TIMEOUT, AL_SOIL_ERR, AL_TEMP_ERR, AL_SOLAR_FAULT,
+  AL_COUNT
+};
+bool alertActive[AL_COUNT] = {false};
+
+// =====================================================================
+//                         TYPES
+//  Defined here, before any function, because the Arduino IDE adds its
+//  own function declarations above the first function in the file.
+// =====================================================================
+enum ClimateMode : uint8_t { CLIMATE_OFF, CLIMATE_AC, CLIMATE_HEAT };
+enum GateState   : uint8_t { GATE_CLOSED, GATE_OPENING, GATE_OPEN, GATE_CLOSING };
+enum PumpState   : uint8_t { PUMP_OFF, PUMP_ON, PUMP_REST };
+enum SolarState  : uint8_t { SOLAR_ALIGNED, SOLAR_TRACKING, SOLAR_NIGHT, SOLAR_FAULT };
+struct Motor { uint8_t en, inA, inB; int8_t dir; unsigned long stoppedAt, moveStart; };
+struct Screen { LiquidCrystal *lcd; char rows[2][17]; };
+enum MainEvent   : uint8_t { EV_WRONG_PW, EV_GATE_OPENING, EV_RAIN, EV_PUMP_STARTED, EV_COUNT };
+
+// =====================================================================
+//                         MAIN LCD EVENT QUEUE
+//  Short messages (5 s each). If several happen together they wait
+//  in line and are shown one after another. Same event is never queued twice.
+// =====================================================================
+MainEvent evQueue[EV_COUNT];
+uint8_t   evCount = 0;
+
+void mainEvent(MainEvent e) {
+  for (uint8_t i = 0; i < evCount; i++) if (evQueue[i] == e) return;   // already waiting
+  if (evCount < EV_COUNT) evQueue[evCount++] = e;
+}
+
+// =====================================================================
+//                         LCD HELPER
+//  Writes exactly 16 characters, and only when the text has changed
+//  (keeps 4 LCDs fast).
+// =====================================================================
+Screen scrMain   = {&mainLcd,   {"", ""}};
+Screen scrDoor   = {&doorLcd,   {"", ""}};
+Screen scrSafety = {&safetyLcd, {"", ""}};
+Screen scrGarden = {&gardenLcd, {"", ""}};
+
+void lcdLine(Screen &s, uint8_t row, const char *text) {
+  char buf[17];
+  uint8_t i = 0;
+  for (; i < 16 && text[i]; i++) buf[i] = text[i];
+  for (; i < 16; i++) buf[i] = ' ';
+  buf[16] = '\0';
+  if (strcmp(buf, s.rows[row]) == 0) return;      // unchanged: skip
+  strcpy(s.rows[row], buf);
+  s.lcd->setCursor(0, row);
+  s.lcd->print(buf);
+}
+
+// =====================================================================
+//                         BUZZERS (3: fire, gas, rain)
+// =====================================================================
+bool fireBuzzOn = false, gasBuzzOn = false, rainBuzzOn = false;
+
+void buzzerWrite(uint8_t pin, bool on) {
+  if (pin == PIN_FIRE_BUZZ) fireBuzzOn = on;
+  else if (pin == PIN_GAS_BUZZ) gasBuzzOn = on;
+  else rainBuzzOn = on;
+#if BUZZER_TYPE == 0
+  digitalWrite(pin, on ? HIGH : LOW);
+#elif BUZZER_TYPE == 1
+  digitalWrite(pin, on ? LOW : HIGH);
+#else
+  if (!on) digitalWrite(pin, LOW);                // tone made in driveBuzzers()
+#endif
+}
+
+void driveBuzzers() {                             // passive buzzers only
+#if BUZZER_TYPE == 2
+  static unsigned long last = 0;
+  static bool level = false;
+  if (micros() - last < 250UL) return;            // ~2 kHz
+  last = micros();
+  level = !level;
+  if (fireBuzzOn) digitalWrite(PIN_FIRE_BUZZ, level);
+  if (gasBuzzOn)  digitalWrite(PIN_GAS_BUZZ,  level);
+  if (rainBuzzOn) digitalWrite(PIN_RAIN_BUZZ, level);
+#endif
+}
+
+void setAlarm(uint8_t red, uint8_t buzz, int green, bool on) {
+  digitalWrite(red, on ? HIGH : LOW);
+  buzzerWrite(buzz, on);
+  if (green >= 0) digitalWrite((uint8_t)green, on ? LOW : HIGH);
+}
+
+// =====================================================================
+//  1. FIRE
+// =====================================================================
+int fireValue = 0;
+
+void updateFire() {
+  fireValue = analogRead(PIN_FIRE);
+  bool fire = fireValue < FIRE_THRESHOLD;
+  if (fire != alertActive[AL_FIRE]) {
+    alertActive[AL_FIRE] = fire;
+    setAlarm(PIN_FIRE_RED, PIN_FIRE_BUZZ, PIN_FIRE_GREEN, fire);
+    Serial.println(fire ? F(">>> FIRE DETECTED!") : F(">>> Fire gone"));
+  }
+}
+
+// =====================================================================
+//  2. GAS
+// =====================================================================
+int gasValue = 0;
+bool gasWarmingUp() { return millis() < GAS_WARMUP_MS; }
+
+void updateGas() {
+  gasValue = analogRead(PIN_GAS);
+  bool gas = !gasWarmingUp() && gasValue >= GAS_THRESHOLD;
+  if (gas != alertActive[AL_GAS]) {
+    alertActive[AL_GAS] = gas;
+    setAlarm(PIN_GAS_RED, PIN_GAS_BUZZ, PIN_GAS_GREEN, gas);
+    Serial.println(gas ? F(">>> GAS LEAKAGE!") : F(">>> Gas gone"));
+  }
+}
+
+// =====================================================================
+//  3. RAIN  (2 wet readings in a row, 250 ms apart)
+// =====================================================================
+int rainValue = 0;
+
+void updateRain() {
+  static unsigned long last = 0;
+  static uint8_t wetCount = 0;
+  if (millis() - last < 250) return;
+  last = millis();
+
+  rainValue = analogRead(PIN_RAIN);
+  if (rainValue < RAIN_THRESHOLD) { if (wetCount < 255) wetCount++; }
+  else wetCount = 0;
+
+  bool rain = wetCount >= 2;
+  if (rain != alertActive[AL_RAIN]) {
+    alertActive[AL_RAIN] = rain;
+    if (rain) mainEvent(EV_RAIN);
+    setAlarm(PIN_RAIN_LED, PIN_RAIN_BUZZ, -1, rain);
+    Serial.println(rain ? F(">>> RAIN DETECTED!") : F(">>> Rain stopped"));
+  }
+}
+
+// =====================================================================
+//  4. CLIMATE  (DHT22 -> blue AC LED / red heater LED)
+// =====================================================================
+ClimateMode climateMode = CLIMATE_OFF;
+float temperature = NAN, humidity = NAN;
+uint8_t dhtFails = 0;
+
+void setClimate(ClimateMode mode) {
+  if (mode == climateMode) return;
+  digitalWrite(PIN_AC_LED, LOW);                  // both OFF first:
+  digitalWrite(PIN_HEATER_LED, LOW);              // never both ON together
+  if (mode == CLIMATE_AC)   digitalWrite(PIN_AC_LED, HIGH);
+  if (mode == CLIMATE_HEAT) digitalWrite(PIN_HEATER_LED, HIGH);
+  climateMode = mode;
+  Serial.println(mode == CLIMATE_AC ? F(">>> AC ON (blue)") :
+                 mode == CLIMATE_HEAT ? F(">>> HEATER ON (red)") : F(">>> AC + heater OFF"));
+}
+
+void updateClimate() {
+  static unsigned long lastRead = 0;
+  if (lastRead == 0 || millis() - lastRead >= 2000) {   // DHT22: every 2 s
+    lastRead = millis() ? millis() : 1;
+    if (DHT.read22(PIN_DHT) == DHTLIB_OK) {
+      temperature = DHT.getTemperature();
+      humidity    = DHT.getHumidity();
+      dhtFails = 0;
+    } else if (dhtFails < 255) dhtFails++;
+  }
+  alertActive[AL_TEMP_ERR] = dhtFails >= 3;             // 3 fails = 6 s
+
+  ClimateMode mode = CLIMATE_OFF;
+  if (!alertActive[AL_TEMP_ERR] && !isnan(temperature)) {
+    if (temperature > AC_ON_ABOVE_C)          mode = CLIMATE_AC;
+    else if (temperature < HEATER_ON_BELOW_C) mode = CLIMATE_HEAT;
+  }
+  // safety: never heat during a fire or a gas leak
+  if (mode == CLIMATE_HEAT && (alertActive[AL_FIRE] || alertActive[AL_GAS])) mode = CLIMATE_OFF;
+  setClimate(mode);
+}
+
+// =====================================================================
+//  5. DOOR LOCK  (keypad + servo on pin 22 + door LCD)
+// =====================================================================
+bool doorOpen = false;
+unsigned long doorOpenedAt = 0, wrongAt = 0;
+bool wrongAtDoor = false;                        // door LCD message (3 s)
+char typed[9];
+uint8_t typedLen = 0;
+int doorPos = DOOR_LOCKED_ANGLE, doorTarget = DOOR_LOCKED_ANGLE; // Current angle/position of the door servo (initialized to locked)
+
+void unlockDoor() {
+  doorTarget = DOOR_OPEN_ANGLE;
+  doorOpen = true;
+  doorOpenedAt = millis();
+  wrongAtDoor = false;
+  alertActive[AL_WRONG_PW] = false;              // correct code clears the alert
+  Serial.println(F(">>> ACCESS GRANTED - door unlocked"));
+}
+
+void lockDoor() {
+  doorTarget = DOOR_LOCKED_ANGLE;
+  if (doorOpen) Serial.println(F(">>> Door locked"));
+  doorOpen = false;
+}
+
+void resetSolarFault();                          // defined in the solar section
+
+void updateKeypad() {
+  char key = keypad.getKey();
+  if (!key) return;
+
+  if (key >= '0' && key <= '9') {
+    if (!doorOpen && typedLen < sizeof(typed) - 1) typed[typedLen++] = key;
+    wrongAtDoor = false;
+    return;
+  }
+  switch (key) {
+    case '#':
+      if (doorOpen) break;
+      typed[typedLen] = '\0';
+      if (strcmp(typed, DOOR_PASSWORD) == 0) unlockDoor();
+      else {
+        wrongAtDoor = true;
+        alertActive[AL_WRONG_PW] = true;
+        mainEvent(EV_WRONG_PW);
+        wrongAt = millis();
+        Serial.println(F(">>> WRONG PASSWORD!"));
+      }
+      typedLen = 0;
+      break;
+    case '*': typedLen = 0; break;
+    case 'D': lockDoor(); typedLen = 0; break;
+    case 'C': resetSolarFault(); break;
+  }
+}
+
+void updateDoor() {
+  unsigned long now = millis();
+  if (doorOpen && now - doorOpenedAt >= DOOR_AUTOLOCK_MS) lockDoor();
+  if (wrongAtDoor && now - wrongAt >= 3000) wrongAtDoor = false;
+  if (alertActive[AL_WRONG_PW] && now - wrongAt >= WRONG_ALERT_MS) alertActive[AL_WRONG_PW] = false;
+
+  // servo: move smoothly, 3° every 15 ms
+  static unsigned long lastStep = 0;
+  if (doorPos != doorTarget && now - lastStep >= 15) {
+    lastStep = now;
+    if (doorPos < doorTarget) doorPos = min(doorPos + 3, doorTarget);
+    else                      doorPos = max(doorPos - 3, doorTarget);
+#if !SOFTWARE_SERVO
+    doorServo.write(doorPos);
+#endif
+  }
+#if SOFTWARE_SERVO
+  static unsigned long lastPulse = 0;            // one pulse every 20 ms: 544-2400 us
+  if (micros() - lastPulse >= 20000UL) {
+    lastPulse = micros();
+    unsigned int width = 544 + (unsigned long)doorPos * (2400 - 544) / 180;
+    digitalWrite(PIN_DOOR_SERVO, HIGH);
+    delayMicroseconds(width);
+    digitalWrite(PIN_DOOR_SERVO, LOW);
+  }
+#endif
+}
+
+// =====================================================================
+//  6. GARAGE GATE  (ultrasonic + servo on pin 9)
+// =====================================================================
+const char *const GATE_NAME[] = {"CLOSED", "OPENING", "OPEN", "CLOSING"};
+GateState gateState = GATE_CLOSED;
+int gatePos = GATE_CLOSED_ANGLE;
+long distanceCm = -1;
+bool carNow = false;
+uint8_t carHits = 0;
+unsigned long carLastSeen = 0;
+
+void setGate(GateState s) {
+  gateState = s;
+  if (s == GATE_OPEN) carLastSeen = millis();    // countdown starts once fully open
+  if (s == GATE_OPENING) mainEvent(EV_GATE_OPENING);
+  Serial.print(F(">>> Gate: "));
+  Serial.println(GATE_NAME[s]);
+}
+
+void updateGate() {
+  unsigned long now = millis();
+
+  // ultrasonic: 10 readings a second
+  static unsigned long lastPing = 0;
+  if (now - lastPing >= 100) {
+    lastPing = now;
+    digitalWrite(PIN_TRIG, LOW);  delayMicroseconds(2);
+    digitalWrite(PIN_TRIG, HIGH); delayMicroseconds(10);
+    digitalWrite(PIN_TRIG, LOW);
+    unsigned long us = pulseIn(PIN_ECHO, HIGH, 25000UL);
+    distanceCm = us ? (long)(us / 58UL) : -1;
+    carNow = distanceCm >= 2 && distanceCm <= VEHICLE_DETECT_CM;
+    if (carNow) { if (carHits < 255) carHits++; carLastSeen = now; }
+    else carHits = 0;
+  }
+
+  switch (gateState) {
+    case GATE_CLOSED:  if (carHits >= 2) setGate(GATE_OPENING); break;
+    case GATE_OPENING: if (gatePos == GATE_OPEN_ANGLE) setGate(GATE_OPEN); break;
+    case GATE_OPEN:    if (!carNow && now - carLastSeen >= GATE_CLOSE_MS) setGate(GATE_CLOSING); break;
+    case GATE_CLOSING:
+      if (carNow)                              setGate(GATE_OPENING);   // car came back
+      else if (gatePos == GATE_CLOSED_ANGLE)   setGate(GATE_CLOSED);
+      break;
+  }
+
+  // servo: 1° every 20 ms
+  static unsigned long lastStep = 0;
+  int target = (gateState == GATE_OPENING || gateState == GATE_OPEN) ? GATE_OPEN_ANGLE : GATE_CLOSED_ANGLE;
+  if (gatePos != target && now - lastStep >= 20) {
+    lastStep = now;
+    gatePos += (gatePos < target) ? 1 : -1;
+    gateServo.write(gatePos);
+  }
+}
+
+int gateSecondsLeft() {
+  unsigned long e = millis() - carLastSeen;
+  return e >= GATE_CLOSE_MS ? 0 : (int)((GATE_CLOSE_MS - e + 999) / 1000);
+}
+
+// =====================================================================
+//  7. IRRIGATION  (soil sensor + relay + pump)
+// =====================================================================
+PumpState pumpState = PUMP_OFF;
+unsigned long pumpSince = 0;
+int soilPct = -1;
+
+void relayWrite(bool on) { digitalWrite(PIN_PUMP_RELAY, (on != RELAY_ACTIVE_LOW) ? HIGH : LOW); }
+
+void setPump(PumpState s) {
+  pumpState = s;
+  pumpSince = millis();
+  relayWrite(s == PUMP_ON);
+  if (s == PUMP_ON) mainEvent(EV_PUMP_STARTED);
+  alertActive[AL_PUMP_TIMEOUT] = (s == PUMP_REST);
+  Serial.println(s == PUMP_ON ? F(">>> PUMP ON") : s == PUMP_REST ? F(">>> PUMP TIMEOUT - resting") : F(">>> PUMP OFF"));
+}
+
+void updateIrrigation() {
+  static unsigned long last = 0;
+  unsigned long now = millis();
+  if (now - last < 1000) return;                  // once a second
+  last = now;
+
+  long sum = 0;
+  for (uint8_t i = 0; i < 8; i++) sum += analogRead(PIN_SOIL);
+  int raw = (int)(sum / 8);
+
+  alertActive[AL_SOIL_ERR] = raw < 20 || raw > 1000;
+  if (alertActive[AL_SOIL_ERR]) {
+    soilPct = -1;
+    if (pumpState == PUMP_ON) setPump(PUMP_OFF);  // never water blind
+    return;
+  }
+  soilPct = constrain(map(raw, SOIL_DRY_RAW, SOIL_WET_RAW, 0, 100), 0, 100);
+
+  switch (pumpState) {
+    case PUMP_OFF:  if (soilPct < PUMP_ON_BELOW_PCT) setPump(PUMP_ON); break;
+    case PUMP_ON:
+      if (soilPct >= PUMP_OFF_AT_PCT)              setPump(PUMP_OFF);
+      else if (now - pumpSince >= PUMP_MAX_RUN_MS) setPump(PUMP_REST);
+      break;
+    case PUMP_REST: if (now - pumpSince >= PUMP_REST_MS) setPump(PUMP_OFF); break;
+  }
+}
+
+// =====================================================================
+//  8. SOLAR TRACKER  (4 LDRs + L298N + 2 motors + 4 limit switches)
+// =====================================================================
+Motor motorH = {PIN_H_EN, PIN_H_IN1, PIN_H_IN2, 0, 0, 0};   // +1 right, -1 left
+Motor motorV = {PIN_V_EN, PIN_V_IN3, PIN_V_IN4, 0, 0, 0};   // +1 up,    -1 down
+
+const char *const SOLAR_NAME[] = {"ALIGNED", "TRACKING", "NIGHT", "FAULT"};
+SolarState solarState = SOLAR_ALIGNED;
+int ldrTL, ldrTR, ldrBL, ldrBR, lightAvg = 0, diffH = 0, diffV = 0;
+
+void motorSetup(Motor &m) {
+  digitalWrite(m.en, LOW); digitalWrite(m.inA, LOW); digitalWrite(m.inB, LOW);
+  pinMode(m.en, OUTPUT);   pinMode(m.inA, OUTPUT);   pinMode(m.inB, OUTPUT);
+  m.stoppedAt = millis();
+}
+
+void motorStop(Motor &m) {
+  analogWrite(m.en, 0); digitalWrite(m.inA, LOW); digitalWrite(m.inB, LOW);
+  if (m.dir != 0) m.stoppedAt = millis();
+  m.dir = 0;
+}
+
+void motorDrive(Motor &m, int8_t dir) {           // reversing always pauses 0.3 s
+  if (dir == 0)     { motorStop(m); return; }
+  if (dir == m.dir) return;
+  if (m.dir != 0)   { motorStop(m); return; }
+  if (millis() - m.stoppedAt < 300) return;
+  digitalWrite(m.inA, dir > 0 ? HIGH : LOW);
+  digitalWrite(m.inB, dir < 0 ? HIGH : LOW);
+  analogWrite(m.en, SOLAR_MOTOR_SPEED);
+  m.dir = dir;
+  m.moveStart = millis();
+}
+
+bool limitHit(uint8_t pin) {
+  bool high = digitalRead(pin) == HIGH;
+  return LIMIT_SWITCH_NC ? high : !high;
+}
+
+int readLight(uint8_t pin) {
+  int v = analogRead(pin);
+  return LDR_INVERTED ? 1023 - v : v;             // always: more light = bigger number
+}
+
+// returns true if this axis has moved too long (fault)
+bool trackAxis(Motor &m, int diff, uint8_t limNeg, uint8_t limPos) {
+  int8_t want = 0;
+  int size = abs(diff);
+  if (m.dir != 0) { if (size > SOLAR_STOP_DIFF)  want = diff > 0 ? 1 : -1; }
+  else            { if (size > SOLAR_START_DIFF) want = diff > 0 ? 1 : -1; }
+  if (want > 0 && limitHit(limPos)) want = 0;     // end of travel
+  if (want < 0 && limitHit(limNeg)) want = 0;
+  if (want != 0 && m.dir == want && millis() - m.moveStart > SOLAR_TIMEOUT_MS) return true;
+  motorDrive(m, want);
+  return false;
+}
+
+void resetSolarFault() {
+  if (solarState == SOLAR_FAULT) {
+    solarState = SOLAR_ALIGNED;
+    alertActive[AL_SOLAR_FAULT] = false;
+    Serial.println(F(">>> Solar fault reset"));
+  }
+}
+
+void updateSolar() {
+  static unsigned long last = 0;
+  static bool filterReady = false;
+  if (millis() - last < 50) return;               // 20 checks a second
+  last = millis();
+
+  int tl = readLight(PIN_LDR_TL), tr = readLight(PIN_LDR_TR);
+  int bl = readLight(PIN_LDR_BL), br = readLight(PIN_LDR_BR);
+  if (!filterReady) { ldrTL = tl; ldrTR = tr; ldrBL = bl; ldrBR = br; filterReady = true; }
+  ldrTL = (ldrTL * 3 + tl) / 4;  ldrTR = (ldrTR * 3 + tr) / 4;   // smoothing
+  ldrBL = (ldrBL * 3 + bl) / 4;  ldrBR = (ldrBR * 3 + br) / 4;
+  lightAvg = (ldrTL + ldrTR + ldrBL + ldrBR) / 4;
+  diffH = (ldrTR + ldrBR) / 2 - (ldrTL + ldrBL) / 2;              // > 0: right brighter
+  diffV = (ldrTL + ldrTR) / 2 - (ldrBL + ldrBR) / 2;              // > 0: top brighter
+
+  if (solarState == SOLAR_FAULT) { motorStop(motorH); motorStop(motorV); return; }
+  if (solarState == SOLAR_NIGHT) {
+    if (lightAvg > SOLAR_DAY_ABOVE) solarState = SOLAR_ALIGNED;
+    else { motorStop(motorH); motorStop(motorV); return; }
+  } else if (lightAvg < SOLAR_NIGHT_BELOW) {
+    solarState = SOLAR_NIGHT;
+    motorStop(motorH); motorStop(motorV);
+    return;
+  }
+
+  bool fH = trackAxis(motorH, diffH, PIN_LIM_LEFT, PIN_LIM_RIGHT);
+  bool fV = trackAxis(motorV, diffV, PIN_LIM_DOWN, PIN_LIM_UP);
+  if (fH || fV) {
+    motorStop(motorH); motorStop(motorV);
+    solarState = SOLAR_FAULT;
+    alertActive[AL_SOLAR_FAULT] = true;
+    Serial.println(F(">>> SOLAR FAULT: motor ran over 20 s (keypad C or Serial r to reset)"));
+  } else {
+    solarState = (motorH.dir || motorV.dir) ? SOLAR_TRACKING : SOLAR_ALIGNED;
+  }
+}
+
+// =====================================================================
+//  9. LCD SCREENS
+// =====================================================================
+bool blinkOn() { return (millis() / 500) % 2 == 0; }
+
+// ---- Door LCD ----
+void drawDoorLcd() {
+  char l[17];
+  if (doorOpen) {
+    unsigned long since = millis() - doorOpenedAt;
+    if (since < 2000) { lcdLine(scrDoor, 0, "ACCESS GRANTED"); lcdLine(scrDoor, 1, "UNLOCKED"); }
+    else {
+      lcdLine(scrDoor, 0, "UNLOCKED");
+      snprintf(l, sizeof l, "LOCKS IN %lus", (DOOR_AUTOLOCK_MS - since + 999) / 1000);
+      lcdLine(scrDoor, 1, l);
+    }
+  } else if (wrongAtDoor) {
+    lcdLine(scrDoor, 0, "WRONG PASSWORD!");
+    lcdLine(scrDoor, 1, "TRY AGAIN");
+  } else {
+    lcdLine(scrDoor, 0, "LOCKED");
+    if (typedLen == 0) lcdLine(scrDoor, 1, "ENTER PASSWORD");
+    else {
+      char stars[9];
+      for (uint8_t i = 0; i < typedLen; i++) stars[i] = '*';
+      stars[typedLen] = '\0';
+      snprintf(l, sizeof l, "PASS: %s", stars);
+      lcdLine(scrDoor, 1, l);
+    }
+  }
+}
+
+// ---- Safety LCD: fire + gas ----
+void drawSafetyLcd() {
+  char l[17];
+  if (alertActive[AL_FIRE]) lcdLine(scrSafety, 0, blinkOn() ? "* FIRE DETECTED!" : "  FIRE DETECTED!");
+  else { snprintf(l, sizeof l, "FIRE: SAFE  %d", fireValue); lcdLine(scrSafety, 0, l); }
+
+  if (gasWarmingUp()) {
+    snprintf(l, sizeof l, "GAS: WARMUP %lus", (GAS_WARMUP_MS - millis()) / 1000 + 1);
+    lcdLine(scrSafety, 1, l);
+  } else if (alertActive[AL_GAS]) lcdLine(scrSafety, 1, blinkOn() ? "* GAS LEAKAGE!" : "  GAS LEAKAGE!");
+  else { snprintf(l, sizeof l, "GAS:  SAFE  %d", gasValue); lcdLine(scrSafety, 1, l); }
+}
+
+// ---- Garden LCD: rain + soil ----
+void drawGardenLcd() {
+  char l[17];
+  if (alertActive[AL_RAIN]) lcdLine(scrGarden, 0, blinkOn() ? "* RAIN DETECTED!" : "  RAIN DETECTED!");
+  else { snprintf(l, sizeof l, "RAIN: NO   %d", rainValue); lcdLine(scrGarden, 0, l); }
+
+  if (alertActive[AL_SOIL_ERR])     snprintf(l, sizeof l, "SOIL SENSOR ERR");
+  else if (soilPct < 0)             snprintf(l, sizeof l, "SOIL: --");
+  else if (pumpState == PUMP_REST)  snprintf(l, sizeof l, "SOIL:%d%%  REST", soilPct);
+  else                              snprintf(l, sizeof l, "SOIL:%d%%  P:%s", soilPct, pumpState == PUMP_ON ? "ON" : "OFF");
+  lcdLine(scrGarden, 1, l);
+}
+
+// ---- Main LCD ----
+//  1) Fire / gas      : shown until the sensor is normal again
+//  2) Events          : wrong password, gate opening, rain, pump started (5 s each)
+//  3) Otherwise       : "Green House" + temperature
+void drawMainLcd() {
+  static bool showing = false;
+  static unsigned long shownSince = 0;
+  unsigned long now = millis();
+  char l2[17];
+
+  bool fire = alertActive[AL_FIRE], gas = alertActive[AL_GAS];
+  if (fire || gas) {
+    if (fire && gas) { lcdLine(scrMain, 0, "FIRE DETECTED!"); lcdLine(scrMain, 1, "GAS LEAKAGE!"); }
+    else if (fire)   { lcdLine(scrMain, 0, "FIRE DETECTED!"); lcdLine(scrMain, 1, blinkOn() ? "!! EVACUATE !!" : ""); }
+    else             { lcdLine(scrMain, 0, "GAS LEAKAGE!");   lcdLine(scrMain, 1, blinkOn() ? "!! VENTILATE !!" : ""); }
+    return;                                       // events keep waiting in the queue
+  }
+
+  // finished showing the current event -> remove it from the queue
+  if (showing && now - shownSince >= EVENT_SHOW_MS) {
+    for (uint8_t i = 1; i < evCount; i++) evQueue[i - 1] = evQueue[i];
+    evCount--;
+    showing = false;
+  }
+  if (evCount > 0) {
+    if (!showing) { showing = true; shownSince = now; }
+    switch (evQueue[0]) {
+      case EV_WRONG_PW:     lcdLine(scrMain, 0, "WRONG PASSWORD!"); lcdLine(scrMain, 1, "AT FRONT DOOR"); break;
+      case EV_GATE_OPENING: lcdLine(scrMain, 0, "GATE OPENING");    lcdLine(scrMain, 1, "CAR DETECTED");  break;
+      case EV_RAIN:         lcdLine(scrMain, 0, "RAIN DETECTED!");  lcdLine(scrMain, 1, "IT IS RAINING"); break;
+      default:
+        lcdLine(scrMain, 0, "PUMP STARTED");
+        if (soilPct >= 0) snprintf(l2, sizeof l2, "SOIL DRY: %d%%", soilPct); else strcpy(l2, "WATERING");
+        lcdLine(scrMain, 1, l2);
+        break;
+    }
+    return;
+  }
+
+  // default screen
+  lcdLine(scrMain, 0, "  Green House");
+  if (alertActive[AL_TEMP_ERR]) strcpy(l2, "TEMP SENSOR ERR");
+  else if (isnan(temperature)) strcpy(l2, "Temp: --.- C");
+  else { char num[8]; dtostrf(temperature, 4, 1, num); snprintf(l2, sizeof l2, "Temp: %s C", num); }
+  lcdLine(scrMain, 1, l2);
+}
+
+void updateDisplays() {
+  static unsigned long last = 0;
+  if (millis() - last < 200) return;              // 5 times a second
+  last = millis();
+  drawMainLcd();
+  drawDoorLcd();
+  drawSafetyLcd();
+  drawGardenLcd();
+}
+
+// =====================================================================
+//  10. SERIAL MONITOR
+// =====================================================================
+void updateSerial() {
+  while (Serial.available()) {
+    char c = Serial.read();
+    if (c == 'r' || c == 'R') resetSolarFault();
+  }
+  static unsigned long last = 0;
+  if (millis() - last < 2000) return;
+  last = millis();
+  Serial.print(F("Fire=")); Serial.print(fireValue);
+  Serial.print(F(" Gas="));  Serial.print(gasValue);
+  Serial.print(F(" Rain=")); Serial.print(rainValue);
+  Serial.print(F(" Soil=")); Serial.print(soilPct); Serial.print('%');
+  Serial.print(F(" T="));    Serial.print(temperature, 1);
+  Serial.print(F(" | Gate=")); Serial.print(GATE_NAME[gateState]);
+  Serial.print(F(" Dist=")); Serial.print(distanceCm);
+  Serial.print(F(" | Door=")); Serial.print(doorOpen ? F("OPEN") : F("LOCKED"));
+  Serial.print(F(" | Solar=")); Serial.print(SOLAR_NAME[solarState]);
+  Serial.print(F(" dH=")); Serial.print(diffH);
+  Serial.print(F(" dV=")); Serial.println(diffV);
+}
+
+// =====================================================================
+//                         SETUP / LOOP
+// =====================================================================
+void setup() {
+  Serial.begin(9600);
+
+  // 1) Things that move or switch power: OFF first
+  relayWrite(false); pinMode(PIN_PUMP_RELAY, OUTPUT); relayWrite(false);
+  motorSetup(motorH);
+  motorSetup(motorV);
+
+  // 2) Buzzers silent before their pins become outputs
+  const uint8_t buzzers[] = {PIN_FIRE_BUZZ, PIN_GAS_BUZZ, PIN_RAIN_BUZZ};
+  for (uint8_t p : buzzers) { buzzerWrite(p, false); pinMode(p, OUTPUT); buzzerWrite(p, false); }
+
+  // 3) LEDs
+  const uint8_t leds[] = {PIN_FIRE_RED, PIN_FIRE_GREEN, PIN_GAS_RED, PIN_GAS_GREEN,
+                          PIN_RAIN_LED, PIN_AC_LED, PIN_HEATER_LED};
+  for (uint8_t p : leds) { pinMode(p, OUTPUT); digitalWrite(p, LOW); }
+  digitalWrite(PIN_FIRE_GREEN, HIGH);             // safe at start
+  digitalWrite(PIN_GAS_GREEN, HIGH);
+
+  // 4) Inputs
+  pinMode(PIN_TRIG, OUTPUT); digitalWrite(PIN_TRIG, LOW);
+  pinMode(PIN_ECHO, INPUT);
+  const uint8_t limits[] = {PIN_LIM_LEFT, PIN_LIM_RIGHT, PIN_LIM_DOWN, PIN_LIM_UP};
+  for (uint8_t p : limits) pinMode(p, INPUT_PULLUP);
+
+  // 5) Servos: door locked, gate closed
+#if SOFTWARE_SERVO
+  pinMode(PIN_DOOR_SERVO, OUTPUT); digitalWrite(PIN_DOOR_SERVO, LOW);
+#else
+  doorServo.attach(PIN_DOOR_SERVO);
+  doorServo.write(DOOR_LOCKED_ANGLE);
+#endif
+  gateServo.attach(PIN_GATE_SERVO);
+  gateServo.write(GATE_CLOSED_ANGLE);
+
+  // 6) LCDs
+  mainLcd.begin(16, 2);  doorLcd.begin(16, 2);
+  safetyLcd.begin(16, 2); gardenLcd.begin(16, 2);
+  lcdLine(scrMain, 0, "SMART HOME");    lcdLine(scrMain, 1, "Starting...");
+  lcdLine(scrDoor, 0, "DOOR LOCK");     lcdLine(scrDoor, 1, "Starting...");
+  lcdLine(scrSafety, 0, "FIRE + GAS");  lcdLine(scrSafety, 1, "Starting...");
+  lcdLine(scrGarden, 0, "RAIN + SOIL"); lcdLine(scrGarden, 1, "Starting...");
+  delay(2000);                                    // DHT22 needs ~2 s after power-on
+
+  Serial.println(F("Smart Home ready. Door password: 1234 then #"));
+}
+
+void loop() {
+  // safety first
+  updateFire();
+  updateGas();
+  updateRain();
+  // user input
+  updateKeypad();
+  updateDoor();
+  // automation
+  updateGate();
+  updateIrrigation();
+  updateSolar();
+  updateClimate();
+  // outputs
+  driveBuzzers();
+  updateDisplays();
+  updateSerial();
+}
